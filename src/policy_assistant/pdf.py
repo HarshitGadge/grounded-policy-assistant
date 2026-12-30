@@ -140,10 +140,9 @@ class GraniteDocling:
         device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
         self._processor = AutoProcessor.from_pretrained(self.model_id)
-        self._model = AutoModelForImageTextToText.from_pretrained(
-            self.model_id, dtype=dtype, device_map=device
-        )
-        self._model.eval()
+        # Moved with .to() rather than device_map=, which would also need accelerate.
+        model = AutoModelForImageTextToText.from_pretrained(self.model_id, dtype=dtype)
+        self._model = model.to(device).eval()
 
     def __call__(self, image: Any) -> str:
         if self._model is None:

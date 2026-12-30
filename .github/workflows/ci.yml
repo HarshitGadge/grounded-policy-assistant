@@ -32,7 +32,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install (with RAGBench, to check it reads the corpus and runs the retriever)
-        run: pip install -e '.[dev]' ragbench-eval 'streamlit>=1.40'
+        # docling-core (not the model) lets the PDF tests turn DocLang into Markdown.
+        run: pip install -e '.[dev,pdf]' ragbench-eval 'streamlit>=1.40' 'docling-core>=2.110'
       - name: Test
         run: pytest -rs --cov=policy_assistant --cov-report=term-missing
 
@@ -51,6 +52,7 @@ jobs:
           /tmp/venv/bin/pip install dist/*.whl
           /tmp/venv/bin/policy-assistant --version
           /tmp/venv/bin/policy-assistant corpus --help
+          /tmp/venv/bin/policy-assistant corpus pdf --help
           /tmp/venv/bin/policy-assistant index build --help
           /tmp/venv/bin/policy-assistant search --help
           /tmp/venv/bin/policy-assistant ask --help

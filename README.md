@@ -92,6 +92,43 @@ policy-assistant search "Can a creditor ask about marital status?" --part 1002
       --retriever policy_assistant.retriever:QdrantRetriever
   ```
 
+## Add PDFs that aren't in eCFR
+
+The regulations come from eCFR as XML, which marks every paragraph, so they never go
+through a PDF parser. Other documents people ask about, such as a CFPB compliance guide
+or a supervisory bulletin, are often only published as PDF. `corpus pdf` turns them into
+a corpus folder in the same layout, which `index build` can index next to the regulations:
+
+```bash
+pip install -e '.[pdf]'
+policy-assistant corpus pdf guide.pdf --title "CFPB Prepaid Rule compliance guide" \
+    --doc-id prepaid-guide --out data/pdf-corpus
+policy-assistant index build --corpus data/corpus --corpus data/pdf-corpus --qdrant data/qdrant
+policy-assistant search "When is a short form disclosure required?" --part prepaid-guide
+```
+
+- **Two parsers.** `--parser text` (the default) reads the PDF's own text layer with
+  [pypdfium2](https://github.com/pypdfium2-team/pypdfium2). It is fast and needs no model,
+  but it finds no headings or tables, and nothing on a scanned page.
+  `--parser docling` runs IBM's
+  [Granite Docling V2](https://huggingface.co/ibm-granite/granite-docling-v2-500m)
+  (500M parameters, Apache 2.0) on an image of each page. It writes DocLang, which
+  [docling-core](https://github.com/docling-project/docling-core) turns into Markdown with
+  headings and tables. `--parser docling:ibm-granite/granite-docling-v2-2b` uses the
+  larger model. Install it with `pip install -e '.[docling]'`; it uses a GPU when there is
+  one and runs, much more slowly, on the CPU otherwise.
+- **Citations.** A chunk never crosses a page and keeps the closest heading above it, even
+  one on an earlier page, so it is cited as `<title>, p. <page>, <heading>`. `--title`
+  sets the title (default: the PDF's own, or its file name), and `--doc-id` sets the id
+  that `--part` filters on (default: the file name).
+- **Pages are saved.** Each converted page's Markdown is kept under `pages/` in the output
+  folder, so a rebuild of the same PDF with the same parser converts nothing again.
+  `--pages 1-3,7` converts only those pages.
+
+The [Docling](.github/workflows/docling.yml) workflow runs the model on a CPU runner: a
+test on a generated page, then both parsers on a few pages of the CFPB's Prepaid Rule
+compliance guide, with a table comparing what each one found.
+
 ## Ask it
 
 ```bash

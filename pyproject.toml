@@ -18,6 +18,12 @@ fastembed = ["fastembed>=0.5"]
 eval = ["ragbench-eval>=1.1.1"]
 # The Streamlit landing page (streamlit_app.py).
 app = ["streamlit>=1.40", "fastembed>=0.5"]
+# policy-assistant serve: a JSON API and an MCP server (FastAPI's app.mcp(), added in
+# FastAPI 0.169). FastAPI's MCP support needs Python 3.11 or newer.
+mcp = [
+  "fastapi[mcp]>=0.169; python_version >= '3.11'",
+  "uvicorn>=0.35; python_version >= '3.11'",
+]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6"]
 
 [project.scripts]

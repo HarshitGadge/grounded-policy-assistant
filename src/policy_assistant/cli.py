@@ -3,6 +3,7 @@
 * ``policy-assistant corpus build`` / ``corpus stats``: download and chunk regulations.
 * ``policy-assistant index build``: embed the corpus into Qdrant.
 * ``policy-assistant search``: the closest chunks to a question, with their citations.
+* ``policy-assistant serve``: a JSON API and an MCP server over the agent.
 """
 
 from __future__ import annotations
@@ -151,6 +152,42 @@ def _report_mode(answerer) -> None:
             "it answered with JSON asked for in the prompt",
             file=sys.stderr,
         )
+
+
+def _serve(args: argparse.Namespace) -> int:
+    import os
+
+    try:
+        import uvicorn
+
+        from .server import ApiKeyVerifier, create_app, index_parts
+    except ImportError:
+        raise SystemExit(
+            "policy-assistant: serve needs the mcp extra (Python 3.11+): pip install '.[mcp]'"
+        ) from None
+    from .agent import PolicyAgent
+    from .answerers import make_answerer
+
+    keys = [k for k in os.environ.get("GPA_API_KEY", "").split(",") if k.strip()]
+    try:
+        auth = ApiKeyVerifier(keys)
+        options = {"effort": args.effort} if args.answerer.startswith("claude") else {}
+        answerer = make_answerer(args.answerer, **options)
+    except ValueError as err:
+        raise SystemExit(f"policy-assistant: {err}") from None
+    index = _open_existing(args)
+    try:
+        agent = PolicyAgent(index, answerer, k=args.k, min_score=args.min_score)
+        app = create_app(agent, auth, parts=index_parts(index))
+        print(
+            f"serving {index.count()} chunks with the {answerer.name} answerer: "
+            f"POST http://{args.host}:{args.port}/ask, MCP at http://{args.host}:{args.port}/mcp",
+            file=sys.stderr,
+        )
+        uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    finally:
+        index.client.close()
+    return 0
 
 
 def _eval_build(args: argparse.Namespace) -> int:
@@ -320,6 +357,23 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--json", action="store_true", help="print the answer as JSON")
     _qdrant_args(ask)
     ask.set_defaults(func=_ask)
+
+    serve = sub.add_parser(
+        "serve",
+        help="serve the agent as a JSON API (POST /ask) and an MCP server (/mcp); "
+        "clients need a bearer token, set in GPA_API_KEY",
+    )
+    serve.add_argument(
+        "--answerer", default="extractive", help="as for ask (default extractive, no key)"
+    )
+    serve.add_argument("--effort", default="medium", help="Claude's effort level")
+    serve.add_argument("-k", type=int, default=5, help="how many chunks to retrieve")
+    serve.add_argument("--min-score", type=float, default=0.0, help="drop chunks scoring lower")
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--log-level", default="info")
+    _qdrant_args(serve)
+    serve.set_defaults(func=_serve)
 
     ev = sub.add_parser("eval", help="build the evaluation set and score the agent")
     ev_sub = ev.add_subparsers(dest="action", required=True)

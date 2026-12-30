@@ -156,6 +156,77 @@ sentence, or refuses when no sentence covers most of the question's words. It ca
 model, so the tests and CI can run the whole graph without a key; it is the floor that
 Claude has to beat in the evaluation.
 
+## Serve it to agents over MCP
+
+`policy-assistant serve` runs one [FastAPI](https://fastapi.tiangolo.com) app with three
+routes:
+
+- `/mcp`: an [MCP](https://modelcontextprotocol.io) server over Streamable HTTP, made
+  with FastAPI's built-in `app.mcp()` (added in FastAPI 0.169). Any MCP client, such as
+  Claude Code, Claude Desktop or a LangGraph agent, can call the assistant as a tool.
+- `POST /ask`: the same answers as JSON, for any HTTP client.
+- `GET /health`: the number of chunks loaded and the CFR parts they cover.
+
+```bash
+pip install -e '.[mcp]'            # Python 3.11 or newer
+export GPA_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+policy-assistant serve --qdrant data/qdrant                    # extractive answerer, no model
+policy-assistant serve --qdrant data/qdrant --answerer openrouter
+```
+
+The MCP server has two tools:
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `ask_regulations` | `question`, optional `parts` (e.g. `["1005"]`) | `answered: true` with numbered claims and their sources (citation, text, eCFR link), or `answered: false` with the refusal reason and the closest passages |
+| `search_regulations` | `query`, `k` (1 to 20, default 5), optional `parts` | the closest passages with their citation, text, score and eCFR link |
+
+Both are marked read-only. Their descriptions tell the calling agent that a refusal
+means the regulation text doesn't support an answer, so it shouldn't fill the gap.
+
+To add it to Claude Code:
+
+```bash
+claude mcp add --transport http policy-assistant http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer $GPA_API_KEY"
+```
+
+Or call it from Python with FastMCP's client:
+
+```python
+from fastmcp import Client
+from fastmcp.client.auth import BearerAuth
+
+async with Client("http://127.0.0.1:8000/mcp", auth=BearerAuth(key)) as client:
+    result = await client.call_tool(
+        "ask_regulations", {"question": "What is a preauthorized transfer?"}
+    )
+    print(result.structured_content)
+```
+
+`scripts/mcp_client_demo.py` does this end to end: it checks that a request without the
+key gets a 401, lists the tools, asks an in-scope and an out-of-scope question, and
+searches once. CI's live job runs it against the real eCFR index on every push and
+saves the session as `results/mcp-run.md` in the run's artifact.
+
+### Authentication
+
+Every route but `/health` needs `Authorization: Bearer <key>`, and the server won't
+start without a key of at least 32 characters in `GPA_API_KEY` (several keys can be
+given, separated by commas). This is set up the way FastAPI's MCP docs require:
+**FastAPI's own dependencies, global ones included, don't run for MCP requests**, so a
+token check written as a FastAPI dependency would protect `/ask` and leave the tools
+open. Instead the key check is a FastMCP auth provider (`ApiKeyVerifier`, which compares
+keys in constant time), passed to `app.mcp(auth=...)` for the tools, and `/ask` calls the
+same provider. Tests start the server on a real port and check that the MCP endpoint
+answers 401 with no key, a wrong key or a key one character short.
+
+`create_app(agent, auth)` in `policy_assistant.server` takes any FastMCP auth provider,
+so a deployment with an identity provider can pass FastMCP's `JWTVerifier` instead of a
+shared key. The server listens on `127.0.0.1` by default. FastMCP only accepts requests
+addressed to localhost unless `FASTAPI_PUBLIC_URL` (or `FASTMCP_HTTP_ALLOWED_HOSTS`)
+names the public host, so serving it on another address is a deliberate step.
+
 ## Landing page
 
 [`streamlit_app.py`](streamlit_app.py) is a one-page site for the project: what it does,
@@ -294,10 +365,11 @@ pytest -m live          # against a corpus and index you built (see tests/live)
 
 The offline tests use a hashing encoder (`--model hashing-512`), which needs no model
 download and only matches shared words, and stand-ins for the Anthropic and OpenRouter
-clients, so they need no key. CI runs lint, the tests on Python 3.10 to 3.13, a package install
+clients, so they need no key. The MCP server's tests (Python 3.11 and newer) call it over
+real HTTP with FastMCP's client. CI runs lint, the tests on Python 3.10 to 3.13, a package install
 check, and a live job that builds the default corpus from eCFR, indexes it with the
 real model, checks that sample questions retrieve the section that answers them, and
-runs the agent with the extractive answerer. If the repository has an
+runs the agent with the extractive answerer, then serves it and calls it over MCP. If the repository has an
 `ANTHROPIC_API_KEY` secret, the live job also asks Claude a few questions and checks
 that it cites the right section and refuses out-of-scope questions. An
 `OPENROUTER_API_KEY` secret does the same with the OpenRouter model (the

@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install (with RAGBench, to check it reads the corpus and runs the retriever)
-        run: pip install -e '.[dev]' ragbench-eval 'streamlit>=1.40'
+        run: pip install -e '.[dev,mcp]' ragbench-eval 'streamlit>=1.40'
       - name: Test
         run: pytest -rs --cov=policy_assistant --cov-report=term-missing
 
@@ -54,6 +54,7 @@ jobs:
           /tmp/venv/bin/policy-assistant index build --help
           /tmp/venv/bin/policy-assistant search --help
           /tmp/venv/bin/policy-assistant ask --help
+          /tmp/venv/bin/policy-assistant serve --help
 
   live:
     # Builds the default corpus from the real eCFR, indexes it in Qdrant with the real
@@ -74,7 +75,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e '.[dev,fastembed,eval,app]'
+      - run: pip install -e '.[dev,fastembed,eval,app,mcp]'
       - name: Install RAGBench from GitHub (recall at any cutoff is not on PyPI yet)
         # ragbench-eval 1.1.1 on PyPI reports recall only at 10 and 100. --recall-k was
         # added on main in HarshitGadge/ragbench PR 16; this pins that commit. Drop this
@@ -134,6 +135,20 @@ jobs:
         run: |
           policy-assistant eval agent --answerer extractive --out results/agent__extractive.json
           policy-assistant eval report results/agent__*.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Serve it and call it over MCP, as an agent would
+        # Starts policy-assistant serve on this runner only (nothing is exposed), with a
+        # throwaway key, and records an MCP client's session in results/mcp-run.md.
+        run: |
+          export GPA_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          policy-assistant serve --qdrant data/qdrant --port 8000 --log-level warning &
+          server=$!
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
+          mkdir -p results
+          status=0
+          python scripts/mcp_client_demo.py --out results/mcp-run.md || status=$?
+          kill "$server"
+          cat results/mcp-run.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - uses: actions/upload-artifact@v4
         with:
           name: results

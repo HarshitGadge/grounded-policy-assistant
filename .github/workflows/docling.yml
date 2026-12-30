@@ -1,0 +1,81 @@
+name: Docling
+
+# Runs IBM's Granite Docling V2 on a CPU runner: the live test on a generated page, then
+# both PDF parsers on a few pages of a real CFPB compliance guide, side by side.
+# It downloads the model from Hugging Face, so it runs only when the PDF code changes,
+# or by hand from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Hugging Face model id
+        default: ibm-granite/granite-docling-v2-500m
+      pages:
+        description: Pages of the CFPB guide to convert
+        default: "1-4"
+  pull_request:
+    paths:
+      - src/policy_assistant/pdf.py
+      - tests/live/test_live_docling.py
+      - .github/workflows/docling.yml
+
+permissions:
+  contents: read
+
+jobs:
+  docling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODEL: ${{ inputs.model || 'ibm-granite/granite-docling-v2-500m' }}
+      PAGES: ${{ inputs.pages || '1-4' }}
+      GPA_DOCLING_MODEL: ${{ inputs.model || 'ibm-granite/granite-docling-v2-500m' }}
+      # The CFPB's Prepaid Rule small entity compliance guide, a public PDF that is not in eCFR.
+      GUIDE_URL: https://files.consumerfinance.gov/f/documents/cfpb_prepaid_small-entity-compliance-guide.pdf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (CPU build of torch, then the docling extra)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[dev,docling]'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ env.MODEL }}
+      - name: Live test, the model on a generated page
+        run: pytest -m live -rs -s tests/live/test_live_docling.py
+      - name: Download the CFPB guide
+        run: curl -fsSL -o prepaid-guide.pdf "$GUIDE_URL" && sha256sum prepaid-guide.pdf
+      - name: Text layer
+        run: |
+          /usr/bin/time -f "text layer: %e s" policy-assistant corpus pdf prepaid-guide.pdf \
+            --parser text --pages "$PAGES" --title "CFPB Prepaid Rule compliance guide" --out out/text
+      - name: Granite Docling
+        run: |
+          /usr/bin/time -f "docling: %e s" policy-assistant corpus pdf prepaid-guide.pdf \
+            --parser "docling:$MODEL" --pages "$PAGES" --title "CFPB Prepaid Rule compliance guide" \
+            --out out/docling
+      - name: Compare
+        run: |
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          print("| parser | chunks | chunks under a heading | distinct headings | table rows |")
+          print("|---|---|---|---|---|")
+          for name in ("text", "docling"):
+              rows = [json.loads(l) for l in open(f"out/{name}/corpus.jsonl")]
+              headed = sum(bool(r["heading"]) for r in rows)
+              headings = len({r["heading"] for r in rows if r["heading"]})
+              tables = sum(l.startswith("|") for r in rows for l in r["text"].splitlines())
+              print(f"| {name} | {len(rows)} | {headed} | {headings} | {tables} |")
+          PY
+          policy-assistant corpus stats out/docling --show 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-corpora
+          path: out/
+          retention-days: 30

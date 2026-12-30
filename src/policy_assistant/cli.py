@@ -1,6 +1,7 @@
 """Command line for the Grounded Policy Assistant.
 
 * ``policy-assistant corpus build`` / ``corpus stats``: download and chunk regulations.
+* ``policy-assistant corpus pdf``: chunk PDFs that aren't in eCFR, such as agency guidance.
 * ``policy-assistant index build``: embed the corpus into Qdrant.
 * ``policy-assistant search``: the closest chunks to a question, with their citations.
 """
@@ -45,7 +46,10 @@ def _build(args: argparse.Namespace) -> int:
 def _stats(args: argparse.Namespace) -> int:
     records = load_corpus(args.folder)
     lengths = sorted(len(r["title"]) + 1 + len(r["text"]) for r in records)
-    by_part = Counter(f"{r['cfr_title']} CFR {r['part']}" for r in records)
+    by_part = Counter(
+        f"PDF {r['part']}" if r.get("source") == "pdf" else f"{r['cfr_title']} CFR {r['part']}"
+        for r in records
+    )
     print(f"{len(records)} chunks")
     for part, n in sorted(by_part.items()):
         print(f"  {part}: {n}")
@@ -54,6 +58,36 @@ def _stats(args: argparse.Namespace) -> int:
         print(f"characters per chunk: min {lengths[0]}, median {mid}, max {lengths[-1]}")
     for r in records[: args.show]:
         print(f"\n[{r['citation']}]\n{r['title']}\n{r['text'][:300]}")
+    return 0
+
+
+def _pdf(args: argparse.Namespace) -> int:
+    from .pdf import PdfSource, build_pdf_corpus, make_converter
+
+    if args.title and len(args.pdf) > 1:
+        raise SystemExit("policy-assistant: --title names one PDF; give one PDF at a time")
+    if args.doc_id and len(args.pdf) > 1:
+        raise SystemExit("policy-assistant: --doc-id names one PDF; give one PDF at a time")
+    for path in args.pdf:
+        if not Path(path).is_file():
+            raise SystemExit(f"policy-assistant: no such file {path}")
+    try:
+        converter = make_converter(args.parser, dpi=args.dpi)
+        sources = [PdfSource(Path(p), args.title or "", args.doc_id or "") for p in args.pdf]
+        manifest = build_pdf_corpus(
+            args.out, sources, converter, max_chars=args.max_chars, pages=args.pages
+        )
+    except (ValueError, ImportError) as err:
+        raise SystemExit(f"policy-assistant: {err}") from None
+    for d in manifest["documents"]:
+        print(
+            f"{d['file']} ({d['doc_id']}): {d['pages_read']} of {d['pages']} pages, "
+            f"{d['pages_converted']} converted, {d['pages_cached']} from the cache, "
+            f"{d['chunks']} chunks"
+        )
+    print(
+        f"{manifest['chunks']} chunks with the {converter.name} parser -> {args.out}/corpus.jsonl"
+    )
     return 0
 
 
@@ -71,11 +105,15 @@ def _open_index(args: argparse.Namespace, model: str):
 
 
 def _index_build(args: argparse.Namespace) -> int:
-    records = load_corpus(args.corpus)
-    manifest_path = Path(args.corpus) / "manifest.json"
+    folders = args.corpus or ["data/corpus"]
+    records = [r for folder in folders for r in load_corpus(folder)]
     corpus_date = ""
-    if manifest_path.exists():
-        corpus_date = json.loads(manifest_path.read_text(encoding="utf-8")).get("date", "")
+    for folder in folders:
+        manifest_path = Path(folder) / "manifest.json"
+        if manifest_path.exists():
+            # The eCFR date; a PDF corpus has none.
+            date = json.loads(manifest_path.read_text(encoding="utf-8")).get("date", "")
+            corpus_date = corpus_date or date
     index = _open_index(args, args.model)
     try:
         n = index.build(records, batch_size=args.batch_size, metadata={"corpus_date": corpus_date})
@@ -279,6 +317,24 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     build.set_defaults(func=_build)
 
+    pdf = corpus_sub.add_parser(
+        "pdf", help="chunk PDFs that aren't in eCFR, such as agency guidance"
+    )
+    pdf.add_argument("pdf", nargs="+", help="PDF files")
+    pdf.add_argument(
+        "--parser",
+        default="text",
+        help="text (the PDF's text layer, default), docling (Granite Docling V2 500M) or "
+        "docling:<Hugging Face model id>",
+    )
+    pdf.add_argument("--out", default="data/pdf-corpus", help="output folder")
+    pdf.add_argument("--title", help="the title chunks are cited by (default: the PDF's own)")
+    pdf.add_argument("--doc-id", help="the id --part filters on (default: the file name)")
+    pdf.add_argument("--pages", help="only these pages, such as 1-3,7")
+    pdf.add_argument("--dpi", type=int, default=144, help="page image resolution for docling")
+    pdf.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    pdf.set_defaults(func=_pdf)
+
     stats = corpus_sub.add_parser("stats", help="summarise a built corpus")
     stats.add_argument("folder", nargs="?", default="data/corpus")
     stats.add_argument("--show", type=int, default=0, help="print the first N chunks")
@@ -287,7 +343,12 @@ def build_parser() -> argparse.ArgumentParser:
     index = sub.add_parser("index", help="embed the corpus into Qdrant")
     index_sub = index.add_subparsers(dest="action", required=True)
     ibuild = index_sub.add_parser("build", help="(re)build the Qdrant collection")
-    ibuild.add_argument("--corpus", default="data/corpus", help="folder with corpus.jsonl")
+    ibuild.add_argument(
+        "--corpus",
+        action="append",
+        help="folder with corpus.jsonl; repeat to index several, such as the regulations "
+        "and a PDF corpus (default data/corpus)",
+    )
     ibuild.add_argument(
         "--model", default=DEFAULT_MODEL, help="fastembed model, or hashing-N (no download)"
     )
@@ -298,7 +359,9 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search", help="find the chunks closest to a question")
     search.add_argument("question")
     search.add_argument("-k", type=int, default=5, help="how many chunks to show")
-    search.add_argument("--part", action="append", help="only this CFR part, e.g. 1005")
+    search.add_argument(
+        "--part", action="append", help="only this CFR part, e.g. 1005, or PDF document id"
+    )
     search.add_argument("--model", help="encoder (default: the one that built the index)")
     _qdrant_args(search)
     search.set_defaults(func=_search)
@@ -316,7 +379,9 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--effort", default="medium", help="Claude's effort level")
     ask.add_argument("-k", type=int, default=5, help="how many chunks to retrieve")
     ask.add_argument("--min-score", type=float, default=0.0, help="drop chunks scoring lower")
-    ask.add_argument("--part", action="append", help="only this CFR part, e.g. 1005")
+    ask.add_argument(
+        "--part", action="append", help="only this CFR part, e.g. 1005, or PDF document id"
+    )
     ask.add_argument("--json", action="store_true", help="print the answer as JSON")
     _qdrant_args(ask)
     ask.set_defaults(func=_ask)
